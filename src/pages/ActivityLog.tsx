@@ -47,7 +47,8 @@ import {
   TriangleAlert,
   ServerCrash,
   Users,
-  Moon
+  Moon,
+  Save
 } from 'lucide-react';
 import { Checkbox } from '@/components/ui/checkbox';
 import { QRCodeCanvas } from 'qrcode.react';
@@ -57,6 +58,7 @@ import {
   ActivityLogEntry,
   UserStats,
   HourlyActivityStat,
+  logActivity,
   fetchActivityLogs,
   fetchUserStats,
   fetchOnlineUsers,
@@ -67,6 +69,7 @@ import {
 } from '@/hooks/useActivityLog';
 import { supabase } from '@/integrations/supabase/client';
 import { db } from '@/lib/db';
+import { syncToGoogleSheetDirectly } from '@/lib/googleSheetsClient';
 import { cn } from '@/lib/utils';
 import { useSecurityAlerts, SecurityAlert, triggerSecurityAlert, getUserIP } from '@/hooks/useSecurityMonitor';
 
@@ -468,6 +471,7 @@ export default function ActivityLog() {
   };
 
   const [qrPrintModal, setQrPrintModal] = useState<{
+    recordId?: string;
     diary: string;
     receiving: string;
     subject: string;
@@ -477,9 +481,29 @@ export default function ActivityLog() {
     additional_mark_to?: string;
     received_from?: string;
     vendor_number?: string;
+    history?: any[];
   } | null>(null);
   const [isPrintingQR, setIsPrintingQR] = useState(false);
   const [isDuplicatePrint, setIsDuplicatePrint] = useState(false);
+
+  const [editRecordModal, setEditRecordModal] = useState<{
+    id: string;
+    cfo_diary_number: string;
+    receiving_number: string;
+    subject: string;
+    mark_to: string;
+    additional_mark_to: string;
+    received_from: string;
+    vendor_number: string;
+    inward_date: string;
+    amount: string;
+    status: string;
+    remarks: string;
+    history?: any[];
+    original?: any;
+  } | null>(null);
+  const [isLoadingEdit, setIsLoadingEdit] = useState(false);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Filters
   const [page, setPage] = useState(0);
@@ -663,7 +687,19 @@ export default function ActivityLog() {
     return found?.config_label || secId;
   };
 
-  const handleOpenPrint = (log: ActivityLogEntry) => {
+  const getPublicTrackUrl = (diary?: string, receiving?: string) => {
+    const d = encodeURIComponent((diary || receiving || '').trim());
+    const r = encodeURIComponent((receiving || diary || '').trim());
+    return `${window.location.origin}/public-track/${d}/${r}`;
+  };
+
+  const extractLogFileIdentifiers = (log: ActivityLogEntry) => {
+    const recordId =
+      log.record_id ||
+      log.details?.after?.id ||
+      log.details?.before?.id ||
+      log.details?.id ||
+      '';
     const diary =
       log.diary_number ||
       log.details?.cfo_diary_number ||
@@ -677,13 +713,198 @@ export default function ActivityLog() {
       log.details?.after?.receiving_number ||
       log.details?.before?.receiving_number ||
       '';
+    return { recordId, diary, receiving };
+  };
 
-    if (!diary && !receiving) {
+  const fetchLiveFileRecord = async (log: ActivityLogEntry) => {
+    const { recordId, diary, receiving } = extractLogFileIdentifiers(log);
+    if (!recordId && !diary && !receiving) return null;
+
+    try {
+      if (recordId) {
+        const { data } = await supabase
+          .from('file_tracking_records' as any)
+          .select('*')
+          .eq('id', recordId)
+          .maybeSingle();
+        if (data) return data as any;
+      }
+      if (diary) {
+        const { data } = await supabase
+          .from('file_tracking_records' as any)
+          .select('*')
+          .eq('cfo_diary_number', diary)
+          .maybeSingle();
+        if (data) return data as any;
+      }
+      if (receiving) {
+        const { data } = await supabase
+          .from('file_tracking_records' as any)
+          .select('*')
+          .eq('receiving_number', receiving)
+          .maybeSingle();
+        if (data) return data as any;
+      }
+    } catch (err) {
+      console.warn('[ActivityLog] Supabase live record lookup failed, trying local db:', err);
+    }
+
+    try {
+      if (recordId) {
+        const local = await db.records.where('id').equals(recordId).first();
+        if (local) return local as any;
+      }
+      if (diary) {
+        const local = await db.records.where('cfo_diary_number').equals(diary).first();
+        if (local) return local as any;
+      }
+      if (receiving) {
+        const local = await db.records.where('receiving_number').equals(receiving).first();
+        if (local) return local as any;
+      }
+    } catch (localErr) {
+      console.warn('[ActivityLog] Local db lookup failed:', localErr);
+    }
+    return null;
+  };
+
+  const handleOpenEdit = async (log: ActivityLogEntry) => {
+    const { recordId, diary, receiving } = extractLogFileIdentifiers(log);
+    if (!recordId && !diary && !receiving) {
       toast.error('This activity is not linked to any file record.');
       return;
     }
 
+    setIsLoadingEdit(true);
+    try {
+      const liveRecord = await fetchLiveFileRecord(log);
+      if (!liveRecord) {
+        toast.error('File record not found in database.');
+        return;
+      }
+
+      setEditRecordModal({
+        id: liveRecord.id,
+        cfo_diary_number: liveRecord.cfo_diary_number || '',
+        receiving_number: liveRecord.receiving_number || '',
+        subject: liveRecord.subject || '',
+        mark_to: liveRecord.mark_to || 'cfo',
+        additional_mark_to: liveRecord.additional_mark_to || '',
+        received_from: liveRecord.received_from || '',
+        vendor_number: liveRecord.vendor_number || '',
+        inward_date: liveRecord.inward_date || '',
+        amount: liveRecord.amount !== undefined && liveRecord.amount !== null ? String(liveRecord.amount) : '',
+        status: liveRecord.status || 'active',
+        remarks: liveRecord.remarks || '',
+        history: Array.isArray(liveRecord.history) ? liveRecord.history : [],
+        original: liveRecord,
+      });
+    } finally {
+      setIsLoadingEdit(false);
+    }
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editRecordModal) return;
+    setIsSavingEdit(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const processorName = getSectionName(userRole || 'admin');
+      const snapshot = {
+        date: nowIso,
+        action: 'EDITED',
+        processed_by: processorName,
+        mark_to: editRecordModal.mark_to,
+        additional_mark_to: editRecordModal.additional_mark_to || undefined,
+        subject: editRecordModal.subject,
+        remarks: editRecordModal.remarks,
+      };
+      const updatedHistory = [...(editRecordModal.history || []), snapshot];
+
+      const updatePayload: Record<string, any> = {
+        cfo_diary_number: editRecordModal.cfo_diary_number.trim(),
+        receiving_number: editRecordModal.receiving_number.trim(),
+        subject: editRecordModal.subject.trim(),
+        mark_to: editRecordModal.mark_to,
+        additional_mark_to: editRecordModal.additional_mark_to || null,
+        received_from: editRecordModal.received_from.trim(),
+        vendor_number: editRecordModal.vendor_number.trim() || null,
+        inward_date: editRecordModal.inward_date.trim() || null,
+        amount: editRecordModal.amount !== '' ? Number(editRecordModal.amount) : null,
+        remarks: editRecordModal.remarks.trim() || null,
+        history: updatedHistory,
+      };
+
+      let { error } = await supabase
+        .from('file_tracking_records' as any)
+        .update(updatePayload)
+        .eq('id', editRecordModal.id);
+
+      // Retry without optional columns if schema doesn't have them (matches offlineSync.ts)
+      if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+        const { additional_mark_to: _amt, ...safeUpdatePayload } = updatePayload;
+        const retry = await supabase
+          .from('file_tracking_records' as any)
+          .update(safeUpdatePayload)
+          .eq('id', editRecordModal.id);
+        error = retry.error;
+      }
+
+      if (error) {
+        console.error('[ActivityLog] Failed to update record:', error);
+        toast.error(`Update failed: ${error.message}`);
+        return;
+      }
+
+      // Keep local IndexedDB & Google Sheet in sync (non-blocking)
+      db.records.where('id').equals(editRecordModal.id).modify({
+        ...updatePayload,
+        is_dirty: false,
+      }).catch(() => {});
+
+      syncToGoogleSheetDirectly({ ...editRecordModal.original, ...updatePayload, id: editRecordModal.id }, 'UPDATE').catch(() => {});
+
+      const { file_image: _img1, file_images: _imgs1, signature_data: _sig1, ...safeBefore } = (editRecordModal.original || {}) as any;
+      logActivity({
+        userRole: userRole || 'unknown',
+        userName: processorName,
+        action: 'EDIT',
+        recordId: editRecordModal.id,
+        diaryNumber: updatePayload.cfo_diary_number,
+        receivingNumber: updatePayload.receiving_number,
+        subject: updatePayload.subject,
+        details: {
+          before: safeBefore,
+          after: { id: editRecordModal.id, ...updatePayload },
+        },
+      });
+
+      toast.success('File record updated successfully!');
+      setEditRecordModal(null);
+      loadData();
+    } catch (err: any) {
+      console.error('[ActivityLog] Error saving edit:', err);
+      toast.error(err?.message || 'Failed to update file record.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  const handleOpenPrint = async (log: ActivityLogEntry) => {
+    const { recordId, diary: logDiary, receiving: logReceiving } = extractLogFileIdentifiers(log);
+
+    if (!recordId && !logDiary && !logReceiving) {
+      toast.error('This activity is not linked to any file record.');
+      return;
+    }
+
+    const liveRecord = await fetchLiveFileRecord(log);
+
+    const diary = liveRecord?.cfo_diary_number || logDiary;
+    const receiving = liveRecord?.receiving_number || logReceiving;
+
     const subject =
+      liveRecord?.subject ||
       log.subject ||
       log.details?.subject ||
       log.details?.after?.subject ||
@@ -691,39 +912,53 @@ export default function ActivityLog() {
       'Subject Details';
 
     const mark_to =
+      liveRecord?.mark_to ||
       log.details?.mark_to ||
       log.details?.after?.mark_to ||
       log.details?.before?.mark_to ||
       'cfo';
 
     const additional_mark_to =
-      log.details?.additional_mark_to ||
-      log.details?.after?.additional_mark_to ||
-      log.details?.before?.additional_mark_to ||
+      liveRecord?.additional_mark_to ??
+      log.details?.additional_mark_to ??
+      log.details?.after?.additional_mark_to ??
+      log.details?.before?.additional_mark_to ??
       '';
 
-    const created_date =
+    const rawCreatedDate =
+      liveRecord?.created_at ||
+      liveRecord?.inward_date ||
       log.details?.inward_date ||
       log.details?.registration_date ||
       log.created_at;
+    const created_date = typeof rawCreatedDate === 'string' && rawCreatedDate.includes('T')
+      ? rawCreatedDate.split('T')[0]
+      : (rawCreatedDate || '');
 
-    const print_date =
+    const rawPrintDate =
+      liveRecord?.print_date ||
       log.details?.print_date ||
       new Date().toISOString().split('T')[0];
+    const print_date = typeof rawPrintDate === 'string' && rawPrintDate.includes('T')
+      ? rawPrintDate.split('T')[0]
+      : rawPrintDate;
 
     const received_from =
+      liveRecord?.received_from ||
       log.details?.received_from ||
       log.details?.after?.received_from ||
       log.details?.before?.received_from ||
       '';
 
     const vendor_number =
+      liveRecord?.vendor_number ||
       log.details?.vendor_number ||
       log.details?.after?.vendor_number ||
       log.details?.before?.vendor_number ||
       '';
 
     setQrPrintModal({
+      recordId: liveRecord?.id || recordId || undefined,
       diary,
       receiving,
       subject,
@@ -733,11 +968,46 @@ export default function ActivityLog() {
       additional_mark_to,
       received_from,
       vendor_number,
+      history: Array.isArray(liveRecord?.history) ? liveRecord.history : undefined,
     });
   };
 
-  const handlePrintQR = () => {
+  const handlePrintQR = async () => {
     if (!qrPrintModal) return;
+
+    if (qrPrintModal.recordId && (qrPrintModal.created_date || qrPrintModal.print_date)) {
+      try {
+        const updatePayload: any = {};
+        if (qrPrintModal.created_date) {
+          const datePart = qrPrintModal.created_date.split('T')[0];
+          const iso = new Date(datePart + 'T00:00:00').toISOString();
+          updatePayload.created_at = iso;
+          updatePayload.inward_date = safeFormatDate(datePart);
+        }
+        if (qrPrintModal.print_date) {
+          updatePayload.print_date = qrPrintModal.print_date.split('T')[0];
+        }
+        if (qrPrintModal.history) {
+          updatePayload.history = [
+            ...qrPrintModal.history,
+            {
+              date: new Date().toISOString(),
+              action: 'BULK_DATE_EDITED',
+              processed_by: getSectionName(userRole || 'admin'),
+            },
+          ];
+        }
+        await supabase
+          .from('file_tracking_records' as any)
+          .update(updatePayload)
+          .eq('id', qrPrintModal.recordId);
+
+        db.records.where('id').equals(qrPrintModal.recordId).modify(updatePayload).catch(() => {});
+      } catch (err) {
+        console.warn('Error saving date override during print:', err);
+      }
+    }
+
     setIsPrintingQR(true);
     document.body.classList.add('printing-qr-ticket');
     setTimeout(() => {
@@ -1331,24 +1601,40 @@ export default function ActivityLog() {
                               )}
                             </TableCell>
                             <TableCell className="align-top py-4 text-right">
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-7 w-7 p-0 bg-white/5 border border-white/10 hover:bg-white/10 rounded-lg text-white/60 hover:text-white"
-                                onClick={() => setSelectedLog(log)}
-                                title="View Diff Details"
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-7 w-7 p-0 bg-white/5 border border-white/10 hover:bg-white/10 rounded-lg text-white/60 hover:text-white"
-                                onClick={() => handleOpenPrint(log)}
-                                title="Print Tracking Slip (QR)"
-                              >
-                                <Printer className="w-3.5 h-3.5" />
-                              </Button>
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 w-7 p-0 bg-white/5 border border-white/10 hover:bg-white/10 rounded-lg text-white/60 hover:text-white"
+                                  onClick={() => setSelectedLog(log)}
+                                  title="View Diff Details"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </Button>
+                                {(log.record_id || log.diary_number || log.receiving_number || log.details?.cfo_diary_number || log.details?.receiving_number) && (
+                                  <>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-7 w-7 p-0 bg-amber-500/10 border border-amber-500/20 hover:bg-amber-500/20 rounded-lg text-amber-400 hover:text-amber-300"
+                                      onClick={() => handleOpenEdit(log)}
+                                      disabled={isLoadingEdit}
+                                      title="Edit File Record"
+                                    >
+                                      <FileEdit className="w-3.5 h-3.5" />
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-7 w-7 p-0 bg-white/5 border border-white/10 hover:bg-white/10 rounded-lg text-white/60 hover:text-white"
+                                      onClick={() => handleOpenPrint(log)}
+                                      title="Print Tracking Slip (QR)"
+                                    >
+                                      <Printer className="w-3.5 h-3.5" />
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
                             </TableCell>
                           </TableRow>
                         );
@@ -1513,8 +1799,18 @@ export default function ActivityLog() {
               )}
             </div>
 
-            {selectedLog && (selectedLog.diary_number || selectedLog.receiving_number || selectedLog.details?.cfo_diary_number || selectedLog.details?.receiving_number) && (
-              <div className="pt-2 flex justify-end">
+            {selectedLog && (selectedLog.record_id || selectedLog.diary_number || selectedLog.receiving_number || selectedLog.details?.cfo_diary_number || selectedLog.details?.receiving_number) && (
+              <div className="pt-2 flex flex-wrap justify-end gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="gap-2 border-amber-500/30 text-amber-400 hover:bg-amber-500 hover:text-black font-bold"
+                  onClick={() => handleOpenEdit(selectedLog)}
+                  disabled={isLoadingEdit}
+                >
+                  {isLoadingEdit ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileEdit className="w-3.5 h-3.5" />}
+                  Edit File Record
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"
@@ -1546,33 +1842,23 @@ export default function ActivityLog() {
                 </div>
               )}
 
-              {/* Full-Slip Official KWSC Watermark - Subtle, light opacity so it doesn't pollute text or print */}
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-[35] overflow-hidden">
-                <img
-                  src="/kwsc-watermark-logo.png"
-                  alt="KWSC Watermark"
-                  className="w-[340px] h-[340px] object-contain opacity-[0.06] select-none print:opacity-[0.08]"
-                />
-              </div>
+              {/* Header Banner - Clean Navy Header (matches FileTracking) */}
+              <div className="relative bg-gradient-to-br from-[#1e3a8a] via-[#1e40af] to-[#2563eb] print:bg-[#1e3a8a] text-white pt-6 pb-9 px-6 text-center overflow-hidden shrink-0">
+                <div className="absolute top-0 right-0 -mt-4 -mr-4 w-24 h-24 bg-white/10 rounded-full blur-xl print:hidden" />
+                <div className="absolute bottom-0 left-0 -mb-4 -ml-4 w-24 h-24 bg-white/10 rounded-full blur-xl print:hidden" />
 
-              {/* Header - Solid rich Navy Blue (#1e3a8a) in print, no dirty grey smudges */}
-              <div className="bg-[#1e3a8a] print:bg-[#1e3a8a] px-6 pt-7 pb-14 rounded-b-[36px] shadow-none relative overflow-hidden shrink-0 border-b-2 border-[#1e3a8a]">
-                {/* Decorative circles - ONLY on screen, hidden on print so they don't cause dirty grey smudges! */}
-                <div className="absolute top-0 right-0 w-64 h-64 bg-white/10 rounded-full -mr-20 -mt-20 blur-3xl print:hidden"></div>
-                <div className="absolute bottom-0 left-0 w-48 h-48 bg-black/10 rounded-full -ml-10 -mb-10 blur-2xl print:hidden"></div>
-
-                <div className="relative flex justify-center items-center mb-3">
-                  <ShieldCheck className="w-10 h-10 text-emerald-400 print:text-emerald-400" />
-                </div>
-
-                <div className="relative text-center space-y-1">
-                  <h1 className="text-white print:text-white text-xl font-black tracking-tight uppercase font-mono" style={{ color: '#ffffff' }}>Verified Tracking</h1>
-                  <p className="text-blue-100 print:text-white text-[11px] font-bold uppercase tracking-widest font-mono" style={{ color: '#ffffff' }}>Karachi Water Corporation</p>
+                <div className="relative text-center flex flex-col items-center space-y-1">
+                  <h1 className="text-white print:text-white text-lg font-black tracking-widest uppercase font-mono" style={{ color: '#ffffff' }}>
+                    File Tracking Slip
+                  </h1>
+                  <p className="text-blue-100/80 print:text-white text-[11px] font-bold uppercase tracking-widest font-mono" style={{ color: '#ffffff' }}>
+                    Karachi Water &amp; Sewerage Corporation
+                  </p>
                 </div>
               </div>
 
               {/* Main Content Card */}
-              <div className="px-5 -mt-8 relative z-10 shrink-0">
+              <div className="px-5 -mt-6 relative z-10 shrink-0">
                 <Card className="rounded-[28px] border border-slate-200 shadow-none overflow-hidden bg-white print:border-none print:shadow-none">
                   <div className="p-1 bg-[#1e3a8a] print:bg-[#1e3a8a]"></div>
                   <CardContent className="pt-5 space-y-5 print:pt-4">
@@ -1679,19 +1965,11 @@ export default function ActivityLog() {
                       <div data-qr-white className="qr-code-white-card bg-white p-3.5 rounded-xl border-2 border-[#1e3a8a] dark:border-sky-400 print:border-[#1e3a8a] flex flex-col items-center shadow-md" style={{ backgroundColor: '#ffffff' }}>
                         <div data-qr-white className="relative inline-flex items-center justify-center p-2 rounded-lg bg-white" style={{ backgroundColor: '#ffffff' }}>
                           <QRCodeCanvas
-                            value={`${window.location.origin}/public-track/${qrPrintModal.diary || qrPrintModal.receiving}/${qrPrintModal.receiving || qrPrintModal.diary}`}
+                            value={getPublicTrackUrl(qrPrintModal.diary, qrPrintModal.receiving)}
                             size={140}
                             level="H"
                             fgColor="#000000"
                             bgColor="#ffffff"
-                            imageSettings={{
-                              src: "/kwsc-watermark-logo.png",
-                              x: undefined,
-                              y: undefined,
-                              height: 28,
-                              width: 28,
-                              excavate: true,
-                            }}
                             style={{ width: '120px', height: '120px', display: 'block' }}
                           />
                         </div>
@@ -1749,6 +2027,180 @@ export default function ActivityLog() {
                     </div>
                   </CardContent>
                 </Card>
+              </div>
+
+              {/* Minimal Thermal Printer Content - Hidden in standard print */}
+              <div className="thermal-only hidden">
+                <div style={{ marginRight: '2mm' }}>
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=${encodeURIComponent(getPublicTrackUrl(qrPrintModal.diary, qrPrintModal.receiving))}&color=000000&margin=0`}
+                    alt="Thermal QR"
+                    style={{ width: '11mm', height: '11mm' }}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', flex: 1, overflow: 'hidden' }}>
+                  <p style={{ fontSize: '10pt', fontWeight: '900', margin: '0', color: 'black', fontFamily: 'monospace', whiteSpace: 'nowrap' }}>
+                    D: {qrPrintModal.diary}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* EDIT FILE RECORD MODAL (Directly updates file_tracking_records & logs EDIT) */}
+      <Dialog open={!!editRecordModal} onOpenChange={(open) => !open && setEditRecordModal(null)}>
+        <DialogContent className="bg-[#0f1115] border-white/10 text-white max-w-xl max-h-[90vh] overflow-y-auto rounded-3xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-lg font-black">
+              <FileEdit className="w-5 h-5 text-amber-400" />
+              Edit File Record
+            </DialogTitle>
+          </DialogHeader>
+
+          {editRecordModal && (
+            <div className="space-y-4 py-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">CFO Diary Number</Label>
+                  <Input
+                    value={editRecordModal.cfo_diary_number}
+                    onChange={(e) => setEditRecordModal({ ...editRecordModal, cfo_diary_number: e.target.value })}
+                    className="bg-black/40 border-white/10 text-white font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Receiving Number</Label>
+                  <Input
+                    value={editRecordModal.receiving_number}
+                    onChange={(e) => setEditRecordModal({ ...editRecordModal, receiving_number: e.target.value })}
+                    className="bg-black/40 border-white/10 text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <Label className="text-[11px] uppercase tracking-wider text-white/60">Subject</Label>
+                <Input
+                  value={editRecordModal.subject}
+                  onChange={(e) => setEditRecordModal({ ...editRecordModal, subject: e.target.value })}
+                  className="bg-black/40 border-white/10 text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Mark To (Department / Section)</Label>
+                  <Select
+                    value={editRecordModal.mark_to}
+                    onValueChange={(val) => setEditRecordModal({ ...editRecordModal, mark_to: val })}
+                  >
+                    <SelectTrigger className="bg-black/40 border-white/10 text-white">
+                      <SelectValue placeholder="Select Department" />
+                    </SelectTrigger>
+                    <SelectContent className="bg-[#181b20] border-white/10 text-white max-h-60">
+                      {(sections || []).map((sec) => (
+                        <SelectItem key={sec.config_key} value={sec.config_key}>
+                          {sec.config_label}
+                        </SelectItem>
+                      ))}
+                      {editRecordModal.mark_to && !(sections || []).some((s) => s.config_key === editRecordModal.mark_to) && (
+                        <SelectItem value={editRecordModal.mark_to}>{editRecordModal.mark_to}</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Additional Mark To</Label>
+                  <Select
+                    value={editRecordModal.additional_mark_to || '__none__'}
+                    onValueChange={(val) => setEditRecordModal({ ...editRecordModal, additional_mark_to: val === '__none__' ? '' : val })}
+                  >
+                    <SelectTrigger className="bg-black/40 border-white/10 text-white">
+                      <SelectValue placeholder="None" />
+                    </SelectTrigger>
+                    <SelectContent className="bg-[#181b20] border-white/10 text-white max-h-60">
+                      <SelectItem value="__none__">None</SelectItem>
+                      {(sections || []).map((sec) => (
+                        <SelectItem key={sec.config_key} value={sec.config_key}>
+                          {sec.config_label}
+                        </SelectItem>
+                      ))}
+                      {editRecordModal.additional_mark_to && !(sections || []).some((s) => s.config_key === editRecordModal.additional_mark_to) && (
+                        <SelectItem value={editRecordModal.additional_mark_to}>{editRecordModal.additional_mark_to}</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Received From / Party</Label>
+                  <Input
+                    value={editRecordModal.received_from}
+                    onChange={(e) => setEditRecordModal({ ...editRecordModal, received_from: e.target.value })}
+                    className="bg-black/40 border-white/10 text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Vendor Number</Label>
+                  <Input
+                    value={editRecordModal.vendor_number}
+                    onChange={(e) => setEditRecordModal({ ...editRecordModal, vendor_number: e.target.value })}
+                    className="bg-black/40 border-white/10 text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Inward Date</Label>
+                  <Input
+                    value={editRecordModal.inward_date}
+                    onChange={(e) => setEditRecordModal({ ...editRecordModal, inward_date: e.target.value })}
+                    className="bg-black/40 border-white/10 text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-[11px] uppercase tracking-wider text-white/60">Amount</Label>
+                  <Input
+                    type="number"
+                    value={editRecordModal.amount}
+                    onChange={(e) => setEditRecordModal({ ...editRecordModal, amount: e.target.value })}
+                    className="bg-black/40 border-white/10 text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <Label className="text-[11px] uppercase tracking-wider text-white/60">Remarks</Label>
+                <textarea
+                  rows={2}
+                  value={editRecordModal.remarks}
+                  onChange={(e) => setEditRecordModal({ ...editRecordModal, remarks: e.target.value })}
+                  className="w-full rounded-md bg-black/40 border border-white/10 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <Button
+                  variant="outline"
+                  onClick={() => setEditRecordModal(null)}
+                  className="border-white/10 bg-white/5 hover:bg-white/10 text-white"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  onClick={handleSaveEdit}
+                  disabled={isSavingEdit}
+                  className="bg-amber-500 hover:bg-amber-600 text-black font-bold gap-2"
+                >
+                  {isSavingEdit ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  Save Changes
+                </Button>
               </div>
             </div>
           )}

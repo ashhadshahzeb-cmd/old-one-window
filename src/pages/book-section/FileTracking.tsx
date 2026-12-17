@@ -1686,19 +1686,7 @@ export default function FileTracking() {
       if (!formData.handover_person_name?.trim()) missingFields.push("File Owner / Handover Person");
     }
 
-    if (!formData.received_from?.trim()) missingFields.push("Vendor / Payee Name");
-    if (!formData.vendor_number?.trim()) missingFields.push("Vendor Number");
 
-    if (formData.mainCategory === "employee" && formData.subCategory && !formData.employee_number?.trim()) {
-      missingFields.push("Employee / Pension Number");
-    }
-    if (formData.mainCategory === "contractor") {
-      if (!formData.employee_number?.trim()) missingFields.push("Select Contractor");
-      if (formData.subCategory && !formData.voucher_code?.trim()) missingFields.push("Voucher Code");
-    }
-    if (((formData.mainCategory === "contractor" && formData.subCategory === "pol_bills") || formData.mainCategory === "pol_bills") && !formData.vehicle_no?.trim()) {
-      missingFields.push("Vehicle No");
-    }
 
     if (!formData.mainCategory) missingFields.push("Main Category");
     if (isPolBills) {
@@ -6120,7 +6108,7 @@ export default function FileTracking() {
                     {/* Field 2: Vendor Name */}
                     <div className="space-y-1.5">
                       <Label className="text-xs uppercase font-bold text-slate-700 dark:text-slate-300 flex items-center justify-between">
-                        <span>Vendor / Payee Name <span className="text-red-500">*</span></span>
+                        <span>Vendor / Payee Name</span>
                         <span className="text-[10px] text-muted-foreground font-normal">Editable</span>
                       </Label>
                       <Input
@@ -6134,8 +6122,8 @@ export default function FileTracking() {
                     {/* Field 3: Vendor Number */}
                     <div className="space-y-1.5">
                       <Label className="text-xs uppercase font-bold text-slate-700 dark:text-slate-300 flex items-center justify-between">
-                        <span>Vendor Number <span className="text-red-500">*</span></span>
-                        <span className="text-[10px] text-red-500 font-semibold">Required</span>
+                        <span>Vendor Number</span>
+                        <span className="text-[10px] text-muted-foreground font-normal">Optional</span>
                       </Label>
                       <Input
                         placeholder="e.g. 10243"
@@ -6190,7 +6178,7 @@ export default function FileTracking() {
                   {formData.mainCategory === 'employee' && formData.subCategory && (
                     <div className="space-y-2 pt-2 border-t border-teal-500/20 relative">
                       <Label className="text-xs uppercase font-bold text-sky-500 flex items-center gap-2">
-                        <User className="w-3.5 h-3.5" /> Employee / Pension Number Lookup <span className="text-red-500">*</span>
+                        <User className="w-3.5 h-3.5" /> Employee / Pension Number Lookup
                       </Label>
                       <div className="relative">
                         <Input
@@ -6289,7 +6277,7 @@ export default function FileTracking() {
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-teal-500/20">
                       <div className="space-y-1.5">
                         <Label className="text-xs uppercase font-bold text-amber-500 flex items-center gap-1.5">
-                          <User className="w-3.5 h-3.5" /> Select Contractor <span className="text-red-500">*</span>
+                          <User className="w-3.5 h-3.5" /> Select Contractor
                         </Label>
                         <Select
                           value={formData.employee_number}
@@ -6318,7 +6306,7 @@ export default function FileTracking() {
                       {formData.subCategory && (
                         <div className="space-y-1.5">
                           <Label className="text-xs uppercase font-bold text-emerald-500 flex items-center gap-1.5">
-                            <FileText className="w-3.5 h-3.5" /> Voucher Code <span className="text-red-500">*</span>
+                            <FileText className="w-3.5 h-3.5" /> Voucher Code
                           </Label>
                           <Input
                             placeholder="Enter Voucher Reference"
@@ -6332,7 +6320,7 @@ export default function FileTracking() {
                       {((formData.mainCategory === 'contractor' && formData.subCategory === 'pol_bills') || formData.mainCategory === 'pol_bills') && (
                         <div className="space-y-1.5">
                           <Label className="text-xs uppercase font-bold text-orange-500 flex items-center gap-1.5">
-                            <MapPin className="w-3.5 h-3.5" /> Vehicle No <span className="text-red-500">*</span>
+                            <MapPin className="w-3.5 h-3.5" /> Vehicle No
                           </Label>
                           <Input
                             placeholder="Enter Vehicle Number"
@@ -7886,33 +7874,15 @@ export default function FileTracking() {
                   </div>
                 )}
 
-                {/* Full-Slip Official KWSC Watermark - Subtle, light opacity so it doesn't pollute text or print */}
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-[35] overflow-hidden">
-                  <img
-                    src="/kwsc-watermark-logo.png"
-                    alt="KWSC Watermark"
-                    className="w-[340px] h-[340px] object-contain opacity-[0.06] select-none print:opacity-[0.08]"
-                  />
-                </div>
-
                 {/* Header Banner - Sleek Navy Gradient with SAP Token & Underline */}
                 <div className="relative bg-gradient-to-br from-[#1e3a8a] via-[#1e40af] to-[#2563eb] print:bg-[#1e3a8a] text-white pt-6 pb-9 px-6 text-center overflow-hidden shrink-0">
                   <div className="absolute top-0 right-0 -mt-4 -mr-4 w-24 h-24 bg-white/10 rounded-full blur-xl" />
                   <div className="absolute bottom-0 left-0 -mb-4 -ml-4 w-24 h-24 bg-white/10 rounded-full blur-xl" />
-
-                  <div className="relative text-center flex flex-col items-center">
-                    {/* Sharp square box: blue border, white background, black text and black underline */}
-                    <div 
-                      className="w-full max-w-[280px] bg-white print:bg-white border-2 border-[#1e3a8a] dark:border-sky-400 print:border-[#1e3a8a] p-3 rounded-none shadow-md"
-                      style={{ backgroundColor: '#ffffff' }}
-                    >
-                      <h1 className="text-slate-900 print:text-black text-base font-black tracking-widest uppercase font-mono" style={{ color: '#0f172a' }}>
-                        SAP TOKEN
-                      </h1>
-                      {/* Clean black underline for manual pen entry */}
-                      <div className="w-full border-b-2 border-slate-900 print:border-black h-5 mt-1" style={{ borderColor: '#0f172a' }}></div>
-                    </div>
-                    <p className="text-blue-100/80 print:text-white text-[11px] font-bold uppercase tracking-widest pt-2 font-mono" style={{ color: '#ffffff' }}>
+                  <div className="relative text-center flex flex-col items-center space-y-1">
+                    <h1 className="text-white print:text-white text-lg font-black tracking-widest uppercase font-mono" style={{ color: '#ffffff' }}>
+                      File Tracking Slip
+                    </h1>
+                    <p className="text-blue-100/80 print:text-white text-[11px] font-bold uppercase tracking-widest font-mono" style={{ color: '#ffffff' }}>
                       Karachi Water &amp; Sewerage Corporation
                     </p>
                   </div>
@@ -8030,14 +8000,6 @@ export default function FileTracking() {
                               level="H"
                               fgColor="#000000"
                               bgColor="#ffffff"
-                              imageSettings={{
-                                src: "/kwsc-watermark-logo.png",
-                                x: undefined,
-                                y: undefined,
-                                height: 28,
-                                width: 28,
-                                excavate: true,
-                              }}
                               style={{ width: '120px', height: '120px', display: 'block' }}
                             />
                           </div>
@@ -8445,14 +8407,6 @@ export default function FileTracking() {
                             alt="QR Code" 
                             className="w-16 h-16"
                           />
-                          {/* Central KWSC Watermark Logo */}
-                          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                            <img
-                              src="/kwsc-watermark-logo.png"
-                              alt="KWSC Watermark"
-                              className="w-5 h-5 object-contain bg-white rounded-full p-0.5 shadow-sm border border-blue-900/40"
-                            />
-                          </div>
                         </div>
                         <p className="text-zinc-400 text-[10px] font-medium tracking-tight mt-1 font-mono">CODE: {ticket.receiving_number}</p>
                       </div>
